@@ -17,6 +17,10 @@ on:
         description: "Rebuild even when that version is already published"
         type: boolean
         default: false
+      keep:
+        description: "How many image versions to keep (default 3)"
+        required: false
+        default: "3"
 
 permissions:
   contents: read
@@ -162,7 +166,7 @@ jobs:
         env:
           DEFAULT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PAT_TOKEN: ${{ secrets.GHCR_TOKEN }}
-          KEEP: "3"
+          KEEP: ${{ inputs.keep || '3' }}
         run: |
           set -euo pipefail
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
