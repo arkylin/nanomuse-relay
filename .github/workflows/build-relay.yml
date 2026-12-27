@@ -1,0 +1,150 @@
+name: build-relay
+
+# Builds ONLY the relay image (nanoMuse Cloud). The runtime image is published upstream
+# (ghcr.io/nano-muse/nanomuse), so this repo does not build it.
+# Source comes from the newest upstream RELEASE: the release tag, downloaded as its
+# source archive. main is never used.
+on:
+  schedule:
+    - cron: "23 19 * * *"   # 19:23 UTC daily = 03:23 Beijing time
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Build this release tag instead of the newest (e.g. v1.0.12)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even when that version is already published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-relay
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: nano-muse/nanoMuse
+  IMAGE: nanomuse-relay
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
+      pre: ${{ steps.pick.outputs.pre }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: pick
+        name: Newest release, if this version is not published yet
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          API="https://api.github.com/repos/${UPSTREAM}"
+
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+            FORCED=1
+          else
+            # releases/latest ignores drafts and pre-releases
+            TAG="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API/releases/latest" | jq -r .tag_name)"
+            FORCED=0
+          fi
+          if [ -z "${TAG}" ] || [ "$TAG" = "null" ]; then echo "no release found upstream"; exit 1; fi
+
+          VER="${TAG#v}"
+          case "$VER" in *-*) PRE=1 ;; *) PRE=0 ;; esac
+
+          LINES="$(git ls-remote --tags "https://github.com/${UPSTREAM}")"
+          SHA="$(printf "%s\n" "$LINES" | awk -v t="refs/tags/${TAG}^{}" '$2==t{print $1}')"
+          [ -n "$SHA" ] || SHA="$(printf "%s\n" "$LINES" | awk -v t="refs/tags/${TAG}" '$2==t{print $1}')"
+          echo "release ${TAG}  ver=${VER}  pre=${PRE}  sha=${SHA}"
+
+          if [ "$FORCED" = "1" ] || [ "${INPUT_FORCE:-false}" = "true" ]; then
+            BUILD=true
+          elif docker manifest inspect "ghcr.io/$OWNER/${IMAGE}:$VER" >/dev/null 2>&1; then
+            echo "ghcr.io/$OWNER/${IMAGE}:$VER already published; nothing to do"
+            BUILD=false
+          else
+            BUILD=true
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "sha=$SHA"
+            echo "pre=$PRE"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: owner
+        name: Lowercase the owner for a ghcr path
+        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - id: src
+        name: Fetch the release source archive
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.detect.outputs.tag }}"
+          mkdir -p src
+          curl -fsSL --retry 5 --retry-delay 2 -o nm.tar.gz \
+            "https://codeload.github.com/${UPSTREAM}/tar.gz/refs/tags/${TAG}"
+          tar -xzf nm.tar.gz -C src --strip-components=1
+          rm -f nm.tar.gz
+          test -f src/cloud/Dockerfile || { echo "release $TAG has no cloud/Dockerfile"; exit 1; }
+          echo "relay source from release $TAG:"
+          ls src/cloud
+
+      - id: meta
+        name: Version tags (a pre-release moves neither X.Y nor latest)
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ steps.owner.outputs.owner }}/${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.detect.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.detect.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.detect.outputs.pre == '0' }}
+            type=raw,value=sha-${{ needs.detect.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ env.UPSTREAM }}
+            org.opencontainers.image.revision=${{ needs.detect.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.detect.outputs.tag }}
+            org.opencontainers.image.title=nanoMuse Cloud relay
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./src/cloud
+          file: ./src/cloud/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=relay
+          cache-to: type=gha,mode=max,scope=relay
