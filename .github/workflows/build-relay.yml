@@ -148,3 +148,57 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=relay
           cache-to: type=gha,mode=max,scope=relay
+
+  prune:
+    # Retention: keep only the newest 3 package versions. The default token is tried
+    # first; if it cannot read versions, the GHCR_TOKEN secret (a PAT with packages
+    # read+write, and delete:packages on classic PATs) is used instead.
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Keep the newest 3 image versions
+        env:
+          DEFAULT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAT_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          KEEP: "3"
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          PKG="nanomuse-relay"
+          API="https://api.github.com"
+          KEEP="${KEEP:-3}"
+
+          TOK=""
+          try_list() {
+            [ -n "${1:-}" ] || return 1
+            code="$(curl -sS -o /tmp/versions.json -w '%{http_code}' \
+              -H "Authorization: Bearer $1" -H "Accept: application/vnd.github+json" \
+              "$API/user/packages/container/$PKG/versions?per_page=100")"
+            [ "$code" = "200" ] || { echo "  token refused (HTTP $code)"; return 1; }
+            TOK="$1"; return 0
+          }
+
+          if try_list "${DEFAULT_TOKEN:-}"; then
+            echo "listing versions with the workflow token"
+          elif try_list "${PAT_TOKEN:-}"; then
+            echo "listing versions with the GHCR_TOKEN secret"
+          else
+            echo "no token may list this package's versions; retention skipped, nothing deleted."
+            echo "grants needed: packages read+write (classic: write:packages, delete:packages)"
+            exit 0
+          fi
+
+          total="$(jq 'length' /tmp/versions.json)"
+          echo "package $PKG has $total version(s); keeping the newest $KEEP"
+          if [ "$total" -le "$KEEP" ]; then echo "nothing to prune"; exit 0; fi
+
+          jq -r 'sort_by(.created_at) | reverse | .['"$KEEP"':][] | "\(.id) \(.created_at) \([.metadata.container.tags[]?]|join(","))"' \
+            /tmp/versions.json | while read -r id created tags; do
+              echo "delete version $id  $created  [$tags]"
+              code="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+                -H "Authorization: Bearer $TOK" -H "Accept: application/vnd.github+json" \
+                "$API/user/packages/container/$PKG/versions/$id")"
+              echo "  -> HTTP $code"
+            done
